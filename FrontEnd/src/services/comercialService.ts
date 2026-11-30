@@ -1,5 +1,9 @@
 import api from './api';
 
+/** `lancarErro`: propaga a falha em vez de devolver vazio — o ErpContext usa pra manter
+ * os dados que já estavam na tela quando uma busca falha (rede/timeout). */
+type OpcoesBusca = { lancarErro?: boolean };
+
 const normalizeEmail = (value: any): string => {
     const email = String(value || '').trim();
     if (email.includes('@')) return email;
@@ -11,11 +15,12 @@ const normalizeEmail = (value: any): string => {
  */
 
 // Busca todos os negócios (Tabela comercialapp_negocio)
-export const getNegocios = async () => {
+export const getNegocios = async (opcoes: OpcoesBusca = {}) => {
     try {
         const response = await api.get('negocios/');
         return response.data;
     } catch (error) {
+        if (opcoes.lancarErro) throw error;
         console.error("Erro ao buscar negócios:", error);
         return [];
     }
@@ -110,7 +115,7 @@ const mapClienteToApi = (cliente: any) => ({
   usuario_responsavel: cliente.usuarioResponsavel || null,
 });
 
-export const getClientes = async () => {
+export const getClientes = async (opcoes: OpcoesBusca = {}) => {
     try {
         const response = await api.get('clientes/');
         if (Array.isArray(response.data)) {
@@ -118,6 +123,7 @@ export const getClientes = async () => {
         }
         return [];
     } catch (error) {
+        if (opcoes.lancarErro) throw error;
         console.error("Erro ao buscar clientes:", error);
         return [];
     }
@@ -175,11 +181,12 @@ export const getOrdensPorNegocio = async (negocioId: any) => {
 };
 
 // Busca todas as Ordens de Serviço
-export const getOrdensServico = async () => {
+export const getOrdensServico = async (opcoes: OpcoesBusca = {}) => {
     try {
         const response = await api.get('ordens-servico/');
         return response.data;
     } catch (error) {
+        if (opcoes.lancarErro) throw error;
         console.error("Erro ao buscar OS:", error);
         return [];
     }

@@ -1,5 +1,9 @@
 import api from './api';
 
+/** `lancarErro`: propaga a falha em vez de devolver vazio — o ErpContext usa pra manter
+ * os dados que já estavam na tela quando uma busca falha (rede/timeout). */
+type OpcoesBusca = { lancarErro?: boolean };
+
 /**
  * Serviço do Financeiro. O estado financeiro é uma lista de "FinRecord"
  * discriminados por `tipo` (ver useFin.ts/finData.ts). O backend expõe:
@@ -10,11 +14,12 @@ import api from './api';
  * continuam funcionando sem alteração — só a persistência mudou (blob -> SQL).
  */
 
-export const getFinanceiro = async (): Promise<any[]> => {
+export const getFinanceiro = async (opcoes: OpcoesBusca = {}): Promise<any[]> => {
   try {
     const response = await api.get('financeiro/');
     return Array.isArray(response.data) ? response.data : [];
   } catch (error) {
+    if (opcoes.lancarErro) throw error;
     console.error('Erro ao carregar financeiro SQL:', error);
     return [];
   }

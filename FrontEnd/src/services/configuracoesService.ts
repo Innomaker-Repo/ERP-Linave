@@ -1,5 +1,9 @@
 import api from './api';
 
+/** `lancarErro`: propaga a falha em vez de devolver vazio — o ErpContext usa pra manter
+ * os dados que já estavam na tela quando uma busca falha (rede/timeout). */
+type OpcoesBusca = { lancarErro?: boolean };
+
 /**
  * Serviço de Configurações (empresa + listas auxiliares). São objetos singleton
  * (`config` e `listas`) guardados numa linha dedicada no SQL. `ctx.config`/`ctx.listas`
@@ -8,7 +12,7 @@ import api from './api';
  *   POST /comercial/configuracoes/ -> substitui o(s) objeto(s) enviado(s)
  */
 
-export const getConfiguracoes = async (): Promise<{ config: any | null; listas: any | null }> => {
+export const getConfiguracoes = async (opcoes: OpcoesBusca = {}): Promise<{ config: any | null; listas: any | null }> => {
   try {
     const response = await api.get('configuracoes/');
     return {
@@ -16,6 +20,7 @@ export const getConfiguracoes = async (): Promise<{ config: any | null; listas: 
       listas: response.data && typeof response.data.listas === 'object' ? response.data.listas : null,
     };
   } catch (error) {
+    if (opcoes.lancarErro) throw error;
     console.error('Erro ao carregar configurações SQL:', error);
     return { config: null, listas: null };
   }

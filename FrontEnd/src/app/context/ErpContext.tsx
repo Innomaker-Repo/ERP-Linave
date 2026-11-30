@@ -1062,40 +1062,50 @@ export function ErpProvider({ children }: { children: React.ReactNode }) {
     // Todos os dados vêm do SQL (sem blob de workspace). O estado já inicia com os
     // defaults (createInitialData(null)); aqui só hidratamos as coleções do backend.
     try {
-      const [backendClientes, backendFornecedores, backendFinanceiro, backendCompras, backendAlmox, backendNegocios, backendOrdens, backendConfiguracoes, backendMedicoes] = await Promise.all([
-        getClientes(),
-        getFornecedores(),
-        getFinanceiro(),
-        getCompras(),
+      // allSettled + `lancarErro`: a coleção cuja busca FALHOU (rede, timeout, 5xx) mantém o
+      // que já estava na tela. Antes cada busca devolvia lista vazia no erro e isso era gravado
+      // no estado — uma falha momentânea fazia o Financeiro/Compras/OS "sumirem" pra quem
+      // estava olhando até o próximo ciclo de 45s.
+      const erro = { lancarErro: true };
+      const resultados = await Promise.allSettled([
+        getClientes(erro),
+        getFornecedores(erro),
+        getFinanceiro(erro),
+        getCompras(erro),
         getAlmoxarifado(),
-        getNegocios(),
-        getOrdensServico(),
-        getConfiguracoes(),
-        getMedicoes(),
+        getNegocios(erro),
+        getOrdensServico(erro),
+        getConfiguracoes(erro),
+        getMedicoes({}, erro),
       ]);
       if (!montadoRef.current) return false;
-      const clientesMapa: Record<string, string> = {};
-      (Array.isArray(backendClientes) ? backendClientes : []).forEach((c: any) => {
-        clientesMapa[String(c.id)] = c.razaoSocial || c.razao_social || '';
+      const ok = (i: number) => resultados[i].status === 'fulfilled';
+      const valor = (i: number): any => (resultados[i] as PromiseFulfilledResult<any>).value;
+      const falhas = resultados.filter((r) => r.status === 'rejected');
+      if (falhas.length) console.error('Falha ao atualizar parte dos dados (mantidos os anteriores):', falhas);
+      setData((prevData: any) => {
+        const clientes = ok(0) ? valor(0) : prevData.clientes;
+        const clientesMapa: Record<string, string> = {};
+        (Array.isArray(clientes) ? clientes : []).forEach((c: any) => {
+          clientesMapa[String(c.id)] = c.razaoSocial || c.razao_social || '';
+        });
+        return {
+          ...prevData,
+          clientes,
+          fornecedores: ok(1) ? valor(1) : prevData.fornecedores,
+          financeiro: ok(2) ? valor(2) : prevData.financeiro,
+          compras: ok(3) ? valor(3).compras : prevData.compras,
+          comprasHistorico: ok(3) ? valor(3).comprasHistorico : prevData.comprasHistorico,
+          almoxerifado: (ok(4) ? valor(4) : null) ?? prevData.almoxerifado,
+          obras: ok(5) ? mapNegociosToObras(valor(5), clientesMapa) : prevData.obras,
+          os: ok(6) ? mapOrdensToOs(valor(6)) : prevData.os,
+          medicoes: ok(8) ? valor(8) : prevData.medicoes,
+          // config/listas: usa o que vier do SQL; senão mantém os defaults já carregados.
+          config: (ok(7) ? valor(7).config : null) ?? prevData.config,
+          listas: (ok(7) ? valor(7).listas : null) ?? prevData.listas,
+        };
       });
-      const obrasFromSql = mapNegociosToObras(backendNegocios, clientesMapa);
-      const osFromSql = mapOrdensToOs(backendOrdens);
-      setData((prevData: any) => ({
-        ...prevData,
-        clientes: backendClientes,
-        fornecedores: backendFornecedores,
-        financeiro: backendFinanceiro,
-        compras: backendCompras.compras,
-        comprasHistorico: backendCompras.comprasHistorico,
-        almoxerifado: backendAlmox ?? prevData.almoxerifado,
-        obras: obrasFromSql,
-        os: osFromSql,
-        medicoes: backendMedicoes,
-        // config/listas: usa o que vier do SQL; senão mantém os defaults já carregados.
-        config: backendConfiguracoes.config ?? prevData.config,
-        listas: backendConfiguracoes.listas ?? prevData.listas,
-      }));
-      return true;
+      return falhas.length === 0;
     } catch (error) {
       console.error('Erro ao carregar dados SQL (clientes/fornecedores/financeiro/compras)', error);
       return false;

@@ -1,5 +1,9 @@
 import api from './api';
 
+/** `lancarErro`: propaga a falha em vez de devolver vazio — o ErpContext usa pra manter
+ * os dados que já estavam na tela quando uma busca falha (rede/timeout). */
+type OpcoesBusca = { lancarErro?: boolean };
+
 /**
  * Serviço de Fornecedores (tabela SQL `comercialapp_fornecedor`).
  * Traduz entre o shape camelCase usado no frontend e o snake_case do backend,
@@ -51,7 +55,7 @@ const mapToApi = (f: any) => ({
   criado_por_nome: f.criadoPor || '',
 });
 
-export const getFornecedores = async () => {
+export const getFornecedores = async (opcoes: OpcoesBusca = {}) => {
   try {
     const response = await api.get('fornecedores/');
     const items = Array.isArray(response.data)
@@ -61,6 +65,7 @@ export const getFornecedores = async () => {
         : [];
     return items.map(mapFromApi);
   } catch (error) {
+    if (opcoes.lancarErro) throw error;
     console.error('Erro ao buscar fornecedores:', error);
     return [];
   }

@@ -1755,7 +1755,8 @@ class DocumentoViewSet(LogMixin, viewsets.ModelViewSet):
         vinculo_id = params.get('vinculo_id')
         categoria = params.get('categoria')
         if vinculo_tipo:
-            qs = qs.filter(vinculo_tipo=vinculo_tipo)
+            # iexact: há documentos gravados com 'OS' e com 'os' (ver documentos_visiveis).
+            qs = qs.filter(vinculo_tipo__iexact=vinculo_tipo)
         if vinculo_id is not None and vinculo_id != '':
             qs = qs.filter(vinculo_id=str(vinculo_id))
         if categoria:

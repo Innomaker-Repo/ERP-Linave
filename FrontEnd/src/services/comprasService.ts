@@ -1,5 +1,9 @@
 import api from './api';
 
+/** `lancarErro`: propaga a falha em vez de devolver vazio — o ErpContext usa pra manter
+ * os dados que já estavam na tela quando uma busca falha (rede/timeout). */
+type OpcoesBusca = { lancarErro?: boolean };
+
 /**
  * Serviço de Compras. As requisições do kanban (ctx.compras) e o histórico
  * (ctx.comprasHistorico) são documentos agregados; o backend faz replace-all por
@@ -15,7 +19,7 @@ import api from './api';
 const migrarStageLegado = (r: any) =>
   (r?.stage === 'APROVACAO' || r?.stage === 'SELECAO_GERENTE') ? { ...r, stage: 'AGUARDANDO_COMERCIAL' } : r;
 
-export const getCompras = async (): Promise<{ compras: any[]; comprasHistorico: any[] }> => {
+export const getCompras = async (opcoes: OpcoesBusca = {}): Promise<{ compras: any[]; comprasHistorico: any[] }> => {
   try {
     const response = await api.get('compras/');
     return {
@@ -23,6 +27,7 @@ export const getCompras = async (): Promise<{ compras: any[]; comprasHistorico: 
       comprasHistorico: Array.isArray(response.data?.comprasHistorico) ? response.data.comprasHistorico : [],
     };
   } catch (error) {
+    if (opcoes.lancarErro) throw error;
     console.error('Erro ao carregar compras SQL:', error);
     return { compras: [], comprasHistorico: [] };
   }

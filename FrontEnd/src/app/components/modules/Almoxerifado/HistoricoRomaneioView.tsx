@@ -5,6 +5,7 @@ import { Badge } from '../../../modules/shared/ui/badge';
 import { Input } from '../../../modules/shared/ui/input';
 import { gerarRomaneioPdf, loadRomaneioLogoBase64, patrimonioDoItem } from './romaneioPdf';
 import { toast } from 'sonner';
+import { comAlmoxarifadoAtual } from '../../../../services/almoxarifadoSeguro';
 import {
   EntradaManutencaoModal, criarEntradaManutencao, gerarIdManutencao, itemPossuiManutencao,
   type ManutencaoHistoricoItem,
@@ -270,185 +271,192 @@ export function HistoricoRomaneioView({ searchQuery }: HistoricoRomaneioViewProp
     setRevertingId(romaneio.id);
 
     try {
-      const previousTables = Array.isArray(almoxerifado?.tables) ? almoxerifado.tables : [];
-      const novosManutencao: ManutencaoHistoricoItem[] = [];
-      const novasBaixas: BaixaHistoricoItem[] = [];
-      const nextTables = previousTables.map((table: any) => {
-        const tableItems = romaneio.items.filter((item) => item.tableName === table.name);
-        if (tableItems.length === 0) return table;
+      // Monta a devolução em cima da versão MAIS RECENTE do servidor, não do `almoxerifado` do
+      // contexto (que pode ter até 45s de atraso): gravar a cópia do contexto apagava o que
+      // outras pessoas lançaram no estoque nesse intervalo.
+      const salvou = await comAlmoxarifadoAtual(async (atual: any) => {
+        const previousTables = Array.isArray(atual?.tables) ? atual.tables : [];
+        const novosManutencao: ManutencaoHistoricoItem[] = [];
+        const novasBaixas: BaixaHistoricoItem[] = [];
+        const nextTables = previousTables.map((table: any) => {
+          const tableItems = romaneio.items.filter((item) => item.tableName === table.name);
+          if (tableItems.length === 0) return table;
 
-        const existingIds = new Set((table.rows || []).map((row: any) => row.id));
+          const existingIds = new Set((table.rows || []).map((row: any) => row.id));
 
-        // 1. Remove definitivamente as linhas marcadas pra baixa (não voltam ao estoque) e
-        //    grava o registro no mesmo histórico usado pela baixa feita direto no Estoque.
-        const rowsAposBaixa = (table.rows || []).filter((row: any) => {
-          const item = tableItems.find((it) => it.rowId === row.id);
-          if (!item) return true;
-          const dadosBaixa = baixaDadosPorItem[itemKey(item)];
-          if (!dadosBaixa) return true;
-          novasBaixas.push({
-            id: uid('baixa'),
-            dataBaixa: dadosBaixa.data,
-            tableName: item.tableName,
-            itemLabel: item.itemLabel,
-            statusAnterior: item.snapshotBefore?.status || '',
-            motivo: dadosBaixa.motivo,
-            osId: romaneio.osId,
-            osLabel: romaneio.osLabel,
-            localizacao: item.snapshotBefore?.localizacao || romaneio.osLocal || '',
-            serviceOS: romaneio.osLabel,
-            snapshot: { ...item.snapshotBefore },
+          // 1. Remove definitivamente as linhas marcadas pra baixa (não voltam ao estoque) e
+          //    grava o registro no mesmo histórico usado pela baixa feita direto no Estoque.
+          const rowsAposBaixa = (table.rows || []).filter((row: any) => {
+            const item = tableItems.find((it) => it.rowId === row.id);
+            if (!item) return true;
+            const dadosBaixa = baixaDadosPorItem[itemKey(item)];
+            if (!dadosBaixa) return true;
+            novasBaixas.push({
+              id: uid('baixa'),
+              dataBaixa: dadosBaixa.data,
+              tableName: item.tableName,
+              itemLabel: item.itemLabel,
+              statusAnterior: item.snapshotBefore?.status || '',
+              motivo: dadosBaixa.motivo,
+              osId: romaneio.osId,
+              osLabel: romaneio.osLabel,
+              localizacao: item.snapshotBefore?.localizacao || romaneio.osLocal || '',
+              serviceOS: romaneio.osLabel,
+              snapshot: { ...item.snapshotBefore },
+            });
+            return false;
           });
-          return false;
+
+          // 2. Atualiza linhas restantes (incrementa quantidade ou restaura item inteiro)
+          const rows = rowsAposBaixa.map((row: any) => {
+            const item = tableItems.find((it) => it.rowId === row.id);
+            if (!item) return row;
+
+            let values: Record<string, string> = { ...row.values };
+
+            if (itemIsMaterial(item)) {
+              const ret = materialReturnQty(item);
+              if (ret > 0) values.quantidade = String(parseQty(values.quantidade) + ret);
+            } else if (itemIsGas(item)) {
+              Object.keys(item.gasQuantities || {}).forEach((gasKey) => {
+                const ret = gasReturnQty(item, gasKey);
+                if (ret > 0) values[gasKey] = String(parseQty(values[gasKey]) + ret);
+              });
+              const total = Object.keys(values)
+                .filter((key) => key.startsWith('gas'))
+                .reduce((soma, key) => soma + parseQty(values[key]), 0);
+              values.total = String(total);
+            } else {
+              // Item inteiro (equipamento/alugado): restaura o estado anterior ao romaneio.
+              values = { ...item.snapshotBefore };
+              const dadosManutencao = manutencaoDadosPorItem[itemKey(item)];
+              if (dadosManutencao) {
+                values.status = 'Em manutenção';
+                novosManutencao.push({
+                  ...criarEntradaManutencao({
+                    row: { id: row.id, tableName: table.name, values },
+                    data: dadosManutencao.data,
+                    motivo: dadosManutencao.motivo,
+                    responsavel: dadosManutencao.responsavel,
+                    observacao: dadosManutencao.observacao,
+                    fotoUrl: dadosManutencao.fotoUrl,
+                    fotoBackendId: dadosManutencao.fotoBackendId,
+                    origem: 'romaneio',
+                  }),
+                  id: dadosManutencao.numeroManutencao,
+                });
+              }
+            }
+
+            return { ...row, values, searchText: buildSearchText(values) };
+          });
+
+          // 3. Recria materiais que saíram totalmente (linha removida do estoque)
+          const recreated = tableItems
+            .filter((item) => itemIsMaterial(item) && !existingIds.has(item.rowId) && materialReturnQty(item) > 0)
+            .map((item) => {
+              const restored = { ...item.snapshotBefore, quantidade: String(materialReturnQty(item)) };
+              return {
+                id: item.rowId,
+                tableName: item.tableName,
+                values: restored,
+                searchText: buildSearchText(restored),
+              };
+            });
+
+          return { ...table, rows: [...recreated, ...rows] };
         });
 
-        // 2. Atualiza linhas restantes (incrementa quantidade ou restaura item inteiro)
-        const rows = rowsAposBaixa.map((row: any) => {
-          const item = tableItems.find((it) => it.rowId === row.id);
-          if (!item) return row;
+        const previousHistory = Array.isArray(atual?.romaneiosHistorico)
+          ? atual.romaneiosHistorico
+          : [];
+        const nextRomaneios = previousHistory.map((entry: RomaneioHistoricoItem) => {
+          if (entry.id !== romaneio.id) return entry;
+          return {
+            ...entry,
+            revertedAt: new Date().toISOString(),
+            revertedBy: cleanValue(userSession?.nome || userSession?.email || 'Usuário'),
+          };
+        });
 
-          let values: Record<string, string> = { ...row.values };
-
-          if (itemIsMaterial(item)) {
-            const ret = materialReturnQty(item);
-            if (ret > 0) values.quantidade = String(parseQty(values.quantidade) + ret);
-          } else if (itemIsGas(item)) {
+        // Eventos de devolução para o histórico de alocações
+        const timestamp = new Date().toISOString();
+        const novosEventos: any[] = [];
+        romaneio.items.forEach((item) => {
+          const localBase = cleanValue(item.snapshotBefore?.localizacao || romaneio.osLocal || '');
+          if (itemIsGas(item)) {
             Object.keys(item.gasQuantities || {}).forEach((gasKey) => {
               const ret = gasReturnQty(item, gasKey);
-              if (ret > 0) values[gasKey] = String(parseQty(values[gasKey]) + ret);
-            });
-            const total = Object.keys(values)
-              .filter((key) => key.startsWith('gas'))
-              .reduce((soma, key) => soma + parseQty(values[key]), 0);
-            values.total = String(total);
-          } else {
-            // Item inteiro (equipamento/alugado): restaura o estado anterior ao romaneio.
-            values = { ...item.snapshotBefore };
-            const dadosManutencao = manutencaoDadosPorItem[itemKey(item)];
-            if (dadosManutencao) {
-              values.status = 'Em manutenção';
-              novosManutencao.push({
-                ...criarEntradaManutencao({
-                  row: { id: row.id, tableName: table.name, values },
-                  data: dadosManutencao.data,
-                  motivo: dadosManutencao.motivo,
-                  responsavel: dadosManutencao.responsavel,
-                  observacao: dadosManutencao.observacao,
-                  fotoUrl: dadosManutencao.fotoUrl,
-                  fotoBackendId: dadosManutencao.fotoBackendId,
-                  origem: 'romaneio',
-                }),
-                id: dadosManutencao.numeroManutencao,
+              if (ret <= 0) return;
+              novosEventos.push({
+                id: uid('desal'),
+                action: 'desalocar',
+                kind: 'gases',
+                dataEvento: timestamp,
+                osId: romaneio.osId,
+                osLabel: romaneio.osLabel,
+                itemLabel: `${item.itemLabel} - ${getGasLabel(gasKey)}`,
+                tableName: item.tableName,
+                quantity: ret,
+                local: localBase,
+                gasName: getGasLabel(gasKey),
               });
-            }
-          }
-
-          return { ...row, values, searchText: buildSearchText(values) };
-        });
-
-        // 3. Recria materiais que saíram totalmente (linha removida do estoque)
-        const recreated = tableItems
-          .filter((item) => itemIsMaterial(item) && !existingIds.has(item.rowId) && materialReturnQty(item) > 0)
-          .map((item) => {
-            const restored = { ...item.snapshotBefore, quantidade: String(materialReturnQty(item)) };
-            return {
-              id: item.rowId,
-              tableName: item.tableName,
-              values: restored,
-              searchText: buildSearchText(restored),
-            };
-          });
-
-        return { ...table, rows: [...recreated, ...rows] };
-      });
-
-      const previousHistory = Array.isArray(almoxerifado?.romaneiosHistorico)
-        ? almoxerifado.romaneiosHistorico
-        : [];
-      const nextRomaneios = previousHistory.map((entry: RomaneioHistoricoItem) => {
-        if (entry.id !== romaneio.id) return entry;
-        return {
-          ...entry,
-          revertedAt: new Date().toISOString(),
-          revertedBy: cleanValue(userSession?.nome || userSession?.email || 'Usuário'),
-        };
-      });
-
-      // Eventos de devolução para o histórico de alocações
-      const timestamp = new Date().toISOString();
-      const novosEventos: any[] = [];
-      romaneio.items.forEach((item) => {
-        const localBase = cleanValue(item.snapshotBefore?.localizacao || romaneio.osLocal || '');
-        if (itemIsGas(item)) {
-          Object.keys(item.gasQuantities || {}).forEach((gasKey) => {
-            const ret = gasReturnQty(item, gasKey);
+            });
+          } else if (itemIsMaterial(item)) {
+            const ret = materialReturnQty(item);
             if (ret <= 0) return;
             novosEventos.push({
               id: uid('desal'),
               action: 'desalocar',
-              kind: 'gases',
+              kind: 'materiais',
               dataEvento: timestamp,
               osId: romaneio.osId,
               osLabel: romaneio.osLabel,
-              itemLabel: `${item.itemLabel} - ${getGasLabel(gasKey)}`,
+              itemLabel: `${item.itemLabel} (x${ret})`,
               tableName: item.tableName,
               quantity: ret,
               local: localBase,
-              gasName: getGasLabel(gasKey),
             });
-          });
-        } else if (itemIsMaterial(item)) {
-          const ret = materialReturnQty(item);
-          if (ret <= 0) return;
-          novosEventos.push({
-            id: uid('desal'),
-            action: 'desalocar',
-            kind: 'materiais',
-            dataEvento: timestamp,
-            osId: romaneio.osId,
-            osLabel: romaneio.osLabel,
-            itemLabel: `${item.itemLabel} (x${ret})`,
-            tableName: item.tableName,
-            quantity: ret,
-            local: localBase,
-          });
-        } else if (!baixaDadosPorItem[itemKey(item)]) {
-          // Item marcado pra baixa não volta pro estoque — sem evento de "desalocar", igual ao
-          // fluxo de Baixa direto do Estoque, que também não grava nada em alocacoesHistorico.
-          novosEventos.push({
-            id: uid('desal'),
-            action: 'desalocar',
-            kind: normalizeKey(item.tableName).includes('alugadosequipamentos') ? 'equipamentos' : 'outros',
-            dataEvento: timestamp,
-            osId: romaneio.osId,
-            osLabel: romaneio.osLabel,
-            itemLabel: item.itemLabel,
-            tableName: item.tableName,
-            local: localBase,
-          });
-        }
+          } else if (!baixaDadosPorItem[itemKey(item)]) {
+            // Item marcado pra baixa não volta pro estoque — sem evento de "desalocar", igual ao
+            // fluxo de Baixa direto do Estoque, que também não grava nada em alocacoesHistorico.
+            novosEventos.push({
+              id: uid('desal'),
+              action: 'desalocar',
+              kind: normalizeKey(item.tableName).includes('alugadosequipamentos') ? 'equipamentos' : 'outros',
+              dataEvento: timestamp,
+              osId: romaneio.osId,
+              osLabel: romaneio.osLabel,
+              itemLabel: item.itemLabel,
+              tableName: item.tableName,
+              local: localBase,
+            });
+          }
+        });
+
+        const previousAlocacoesHistorico = Array.isArray(atual?.alocacoesHistorico)
+          ? atual.alocacoesHistorico
+          : [];
+        const previousManutencaoHistorico = Array.isArray(atual?.manutencaoHistorico)
+          ? atual.manutencaoHistorico
+          : [];
+        const previousBaixasHistorico = Array.isArray(atual?.baixasHistorico)
+          ? atual.baixasHistorico
+          : [];
+
+        await saveEntity('almoxerifado', {
+          ...(atual || {}),
+          version: 2,
+          tables: nextTables,
+          romaneiosHistorico: nextRomaneios,
+          alocacoesHistorico: [...novosEventos, ...previousAlocacoesHistorico],
+          manutencaoHistorico: [...novosManutencao, ...previousManutencaoHistorico],
+          baixasHistorico: [...novasBaixas, ...previousBaixasHistorico],
+        });
+
+        return true;
       });
-
-      const previousAlocacoesHistorico = Array.isArray(almoxerifado?.alocacoesHistorico)
-        ? almoxerifado.alocacoesHistorico
-        : [];
-      const previousManutencaoHistorico = Array.isArray(almoxerifado?.manutencaoHistorico)
-        ? almoxerifado.manutencaoHistorico
-        : [];
-      const previousBaixasHistorico = Array.isArray(almoxerifado?.baixasHistorico)
-        ? almoxerifado.baixasHistorico
-        : [];
-
-      await saveEntity('almoxerifado', {
-        ...(almoxerifado || {}),
-        version: 2,
-        tables: nextTables,
-        romaneiosHistorico: nextRomaneios,
-        alocacoesHistorico: [...novosEventos, ...previousAlocacoesHistorico],
-        manutencaoHistorico: [...novosManutencao, ...previousManutencaoHistorico],
-        baixasHistorico: [...novasBaixas, ...previousBaixasHistorico],
-      });
-
+      if (!salvou) return; // comAlmoxarifadoAtual já avisou o usuário
       closeReturnModal();
     } catch (error) {
       console.error('Erro ao reverter romaneio no Almoxarifado:', error);

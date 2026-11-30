@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Anchor, Cable, CheckCircle2, ChevronDown, ChevronUp, ClipboardList, Container, Cpu, Download, Droplets, Flame, Gauge, Hammer, HardHat, Layers3, Link2, MapPin, Microscope, Package, Plus, Search, Table2, Trash2, Wrench, X, Zap } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { baixarPlanilha } from '../../../utils/planilhaExcel';
@@ -18,6 +18,7 @@ import {
   type ManutencaoHistoricoItem,
 } from './manutencaoShared';
 import { comAlmoxarifadoAtual, novoIdDeLinha, semIdsDeLinhaRepetidos } from '../../../../services/almoxarifadoSeguro';
+import { mesclarEstoque, mesmoEstoque, type EstadoEstoque } from './estoqueMescla';
 import { getLogoUrlForEmpresa } from '../../../utils/company';
 
 interface StockColumn {
@@ -674,6 +675,42 @@ const renomearTabelaAntiga = (table: StockTable): StockTable => {
   };
 };
 
+// Mesmo formato do estado local da tela, a partir do objeto do servidor (ou do próprio estado
+// local): ids de linha únicos, tabelas renomeadas, colunas reconciliadas com o código, status
+// normalizado e tabelas novas do código incluídas. Campo ausente no servidor fica com `padrao`.
+// Idempotente — aplicar duas vezes dá o mesmo resultado (a mesclagem depende disso).
+const normalizarEstadoEstoque = (almox: any, padrao: EstadoEstoque): EstadoEstoque => {
+  const a = semIdsDeLinhaRepetidos(almox && typeof almox === 'object' ? almox : {});
+  let tables = padrao.tables;
+  if (Array.isArray(a.tables)) {
+    const persistidas = a.tables.map(renomearTabelaAntiga).map((table: StockTable) => ({
+      ...table,
+      columns: reconcileTableColumns(table),
+      rows: Array.isArray(table.rows)
+        ? table.rows.map((row) => {
+            const values = normalizeRowValues(row.values);
+            return { ...row, values: table.name === 'Andaimes' ? normalizarItemAndaime(values) : values };
+          })
+        : [],
+    }));
+    // Categoria/subtipo NOVO no código (ex.: "Eslingas", "Caixa Metálica / Skid") que a
+    // instância ainda não tinha salvo — sem isso a tabela nova nunca aparecia.
+    const nomesPersistidos = new Set(persistidas.map((t: StockTable) => t.name));
+    tables = [...persistidas, ...STOCK_TABLES.filter((t) => !nomesPersistidos.has(t.name))];
+  }
+  const lista = (v: any, p: any[]) => (Array.isArray(v) ? v : p);
+  return {
+    tables,
+    gasTypes: lista(a.gasTypes, padrao.gasTypes),
+    allocations: lista(a.allocations, padrao.allocations),
+    baixasHistorico: lista(a.baixasHistorico, padrao.baixasHistorico),
+    alocacoesHistorico: lista(a.alocacoesHistorico, padrao.alocacoesHistorico),
+    romaneiosHistorico: lista(a.romaneiosHistorico, padrao.romaneiosHistorico),
+    manutencaoHistorico: lista(a.manutencaoHistorico, padrao.manutencaoHistorico),
+    imagensPorItem: a.imagensPorItem && typeof a.imagensPorItem === 'object' ? a.imagensPorItem : padrao.imagensPorItem,
+  };
+};
+
 const getCommonColumns = (tables: StockTable[]) => {
   if (tables.length === 0) return sharedColumns;
 
@@ -729,7 +766,7 @@ const createRegisterValues = (table?: StockTable, baseValues: Record<string, str
 };
 
 export function EstoqueView({ searchQuery, mode = 'manage' }: StockViewProps) {
-  const { os, obras, almoxerifado, saveEntity, loading, manualRefreshTick } = useErp();
+  const { os, obras, almoxerifado, saveEntity, loading, manualRefreshTick, userSession } = useErp() as any;
 
   // Rótulo EXIBIDO da OS: "<número> — <embarcação>" (padrão do ERP). Só para a interface —
   // `getOsOptionLabel` continua sendo a identidade usada para casar/gravar valores, então
@@ -738,17 +775,8 @@ export function EstoqueView({ searchQuery, mode = 'manage' }: StockViewProps) {
     (item: any) => formatOsLabel(item, obras) || getOsOptionLabel(item),
     [obras],
   );
-  const hasHydratedPersistedState = useRef(false);
-  // A hidratação inicial chama vários `setXxx` (tables/gasTypes/allocations/...) que o efeito
-  // de auto-save abaixo observa — sem essa trava, todo mount re-salva de volta exatamente o
-  // que acabou de ler (ou, numa corrida em que o contexto ainda não tinha entregue os dados
-  // reais, uma cópia incompleta), o que já causou perda de dados real no Almoxarifado.
-  const skipNextAutoSave = useRef(false);
-  // Último `manualRefreshTick` (ErpContext) já processado — quando o valor muda, é porque o
-  // usuário clicou "Atualizar" no Header, e é o único caso em que vale a pena substituir
-  // `tables`/etc. já hidratados pela cópia fresca do servidor (ver efeito de hidratação
-  // abaixo). Fora isso, essa tela nunca se resincroniza sozinha depois da primeira carga —
-  // de propósito, pra não apagar um cadastro em andamento.
+  // Último `manualRefreshTick` (ErpContext) já processado — só serve pra avisar quando o
+  // "Atualizar" do Header é clicado com o formulário de cadastro aberto (ver sincronização abaixo).
   const ultimoRefreshTickProcessado = useRef(manualRefreshTick);
   const [ordensServicoBackend, setOrdensServicoBackend] = useState<OrdemServicoResumo[]>([]);
   const [publicSearch, setPublicSearch] = useState<string>(searchQuery || '');
@@ -887,110 +915,112 @@ export function EstoqueView({ searchQuery, mode = 'manage' }: StockViewProps) {
     }
   }, [isEquipAllocateModalOpen, availableOS, os]);
 
+  // ---- Sincronização com o servidor (ver estoqueMescla.ts) ----------------------------------
+  // `baseRef` = versão do servidor de que o estado local partiu. Toda vez que o contexto traz
+  // uma versão nova (polling de 45s, foco de aba, "Atualizar" ou a gravação de outra tela),
+  // ela é mesclada ao que está na tela — quem está com o Estoque aberto (o admin inclusive)
+  // passa a ver o que os outros lançaram, sem perder o que ainda não foi gravado. Antes a tela
+  // carregava o servidor UMA vez e o auto-save regravava essa cópia antiga por cima de tudo,
+  // apagando lançamentos feitos por outras pessoas nesse meio-tempo.
+  const estadoLocal: EstadoEstoque = useMemo(() => ({
+    tables, gasTypes, allocations, baixasHistorico, alocacoesHistorico, romaneiosHistorico, manutencaoHistorico, imagensPorItem,
+  }), [tables, gasTypes, allocations, baixasHistorico, alocacoesHistorico, romaneiosHistorico, manutencaoHistorico, imagensPorItem]);
+  const estadoLocalRef = useRef(estadoLocal);
+  estadoLocalRef.current = estadoLocal;
+  const baseRef = useRef<EstadoEstoque | null>(null);
+
+  const aplicarEstado = useCallback((e: EstadoEstoque) => {
+    setTables(e.tables);
+    setGasTypes(e.gasTypes);
+    setAllocations(e.allocations);
+    setBaixasHistorico(e.baixasHistorico);
+    setAlocacoesHistorico(e.alocacoesHistorico);
+    setRomaneiosHistorico(e.romaneiosHistorico);
+    setManutencaoHistorico(e.manutencaoHistorico);
+    setImagensPorItem(e.imagensPorItem);
+  }, []);
+
   useEffect(() => {
-    // Refresh manual (botão "Atualizar" do Header) é a ÚNICA exceção à trava de "só hidrata
-    // uma vez": o usuário pediu explicitamente, então aceita a cópia do servidor por cima do
-    // que esta tela já tinha. Com o formulário de cadastro aberto, melhor não — substituir
-    // `tables` por baixo de um cadastro em andamento pode descasar `registerValues` da linha
-    // sendo editada, então nesse caso só avisa e deixa pra próxima vez.
-    const pediuRefreshManual = manualRefreshTick !== ultimoRefreshTickProcessado.current;
-    if (pediuRefreshManual && isRegisterOpen) {
+    // Com o formulário de cadastro aberto, espera fechar (o efeito roda de novo quando
+    // `isRegisterOpen` muda) — trocar `tables` por baixo de um cadastro em andamento pode
+    // descasar `registerValues` da linha sendo editada.
+    if (manualRefreshTick !== ultimoRefreshTickProcessado.current && isRegisterOpen) {
       toast.error('Feche o formulário de cadastro antes de atualizar os dados desta tela.');
-      ultimoRefreshTickProcessado.current = manualRefreshTick;
+    }
+    ultimoRefreshTickProcessado.current = manualRefreshTick;
+    if (loading || isRegisterOpen) return;
+
+    const local = normalizarEstadoEstoque(estadoLocalRef.current, estadoLocalRef.current);
+    if (!almoxerifado || typeof almoxerifado !== 'object') {
+      if (!baseRef.current) baseRef.current = local; // servidor vazio/indisponível: parte do padrão
       return;
     }
+    const servidor = normalizarEstadoEstoque(almoxerifado, local);
+    const base = baseRef.current;
+    if (!base) {
+      baseRef.current = servidor;
+      aplicarEstado(servidor);
+      return;
+    }
+    if (mesmoEstoque(servidor, base)) return; // nada de novo no servidor
+    const mesclado = mesclarEstoque(base, local, servidor);
+    baseRef.current = servidor;
+    if (!mesmoEstoque(mesclado, local)) aplicarEstado(mesclado);
+  }, [loading, almoxerifado, manualRefreshTick, isRegisterOpen, aplicarEstado]);
 
-    if (loading || (hasHydratedPersistedState.current && !pediuRefreshManual)) return;
-    ultimoRefreshTickProcessado.current = manualRefreshTick;
-
-    if (almoxerifado && typeof almoxerifado === 'object') {
-      if (Array.isArray(almoxerifado.tables)) {
-        const persistidas = semIdsDeLinhaRepetidos(almoxerifado).tables.map(renomearTabelaAntiga).map((table: StockTable) => ({
-          ...table,
-          // Reconcilia com as colunas canônicas para incorporar colunas novas (ex.: "peso")
-          // em dados persistidos antes da mudança, sem perder linhas/colunas customizadas.
-          columns: reconcileTableColumns(table),
-          rows: Array.isArray(table.rows)
-            ? table.rows.map((row) => {
-                const values = normalizeRowValues(row.values);
-                return { ...row, values: table.name === 'Andaimes' ? normalizarItemAndaime(values) : values };
-              })
-            : []
-        }));
-        // Categoria/subtipo NOVO no código (ex.: "Eslingas", "Caixa Metálica / Skid") que a
-        // instância ainda não tinha salvo — sem isso, o blob persistido pisava no default e a
-        // tabela nova nunca aparecia pra quem já usava o Almoxarifado antes dela existir.
-        const nomesPersistidos = new Set(persistidas.map((t: StockTable) => t.name));
-        const novasDoCodigo = STOCK_TABLES.filter((t) => !nomesPersistidos.has(t.name));
-        setTables([...persistidas, ...novasDoCodigo]);
-      }
-
-      if (Array.isArray(almoxerifado.gasTypes)) {
-        setGasTypes(almoxerifado.gasTypes);
-      }
-
-      if (Array.isArray(almoxerifado.allocations)) {
-        setAllocations(almoxerifado.allocations);
-      }
-
-      if (Array.isArray(almoxerifado.baixasHistorico)) {
-        setBaixasHistorico(almoxerifado.baixasHistorico);
-      }
-
-      if (Array.isArray(almoxerifado.alocacoesHistorico)) {
-        setAlocacoesHistorico(almoxerifado.alocacoesHistorico);
-      }
-      if (Array.isArray(almoxerifado.romaneiosHistorico)) {
-        setRomaneiosHistorico(almoxerifado.romaneiosHistorico);
-      }
-      if (Array.isArray(almoxerifado.manutencaoHistorico)) {
-        setManutencaoHistorico(almoxerifado.manutencaoHistorico);
-      }
-      if (Array.isArray(almoxerifado.selectedForRomaneio)) {
-        try {
-          setSelectedForRomaneio(new Set(almoxerifado.selectedForRomaneio));
-        } catch (e) {
+  // Auto-save: grava só se o estado local difere da base, e grava a MESCLA com a versão mais
+  // recente do servidor (nunca a cópia local inteira). Debounce de 400ms: a hidratação e os
+  // handlers chamam vários `setXxx` em sequência que nem sempre colapsam num commit só.
+  const salvandoRef = useRef(false);
+  // Mudança feita enquanto uma gravação estava em andamento: grava de novo ao terminar.
+  const [regravar, setRegravar] = useState(0);
+  const regravarPendenteRef = useRef(false);
+  useEffect(() => {
+    const timeoutId = window.setTimeout(async () => {
+      const base = baseRef.current;
+      if (!base) return;
+      if (salvandoRef.current) { regravarPendenteRef.current = true; return; }
+      const local = normalizarEstadoEstoque(estadoLocalRef.current, estadoLocalRef.current);
+      if (mesmoEstoque(local, base)) return;
+      salvandoRef.current = true;
+      try {
+        const mesclado = await comAlmoxarifadoAtual(async (bruto) => {
+          const servidor = normalizarEstadoEstoque(bruto, local);
+          const resultado = mesclarEstoque(base, local, servidor);
+          await saveEntity('almoxerifado', { ...bruto, version: 2, ...resultado });
+          return resultado;
+        });
+        if (!mesclado) return; // comAlmoxarifadoAtual já avisou o usuário
+        baseRef.current = mesclado;
+        // O que a pessoa mudou enquanto gravava continua valendo (e será gravado em seguida).
+        const atual = normalizarEstadoEstoque(estadoLocalRef.current, estadoLocalRef.current);
+        const proximo = mesclarEstoque(local, atual, mesclado);
+        if (!mesmoEstoque(proximo, atual)) aplicarEstado(proximo);
+        if (!mesmoEstoque(proximo, mesclado)) regravarPendenteRef.current = true;
+      } finally {
+        salvandoRef.current = false;
+        if (regravarPendenteRef.current) {
+          regravarPendenteRef.current = false;
+          setRegravar((n) => n + 1);
         }
       }
-
-      if (almoxerifado.imagensPorItem && typeof almoxerifado.imagensPorItem === 'object') {
-        setImagensPorItem(almoxerifado.imagensPorItem);
-      }
-
-      hasHydratedPersistedState.current = true;
-      skipNextAutoSave.current = true;
-      return;
-    }
-
-    hasHydratedPersistedState.current = true;
-  }, [loading, almoxerifado, manualRefreshTick, isRegisterOpen]);
-
-  useEffect(() => {
-    if (!hasHydratedPersistedState.current) return;
-    if (skipNextAutoSave.current) { skipNextAutoSave.current = false; return; }
-    // A hidratação chama vários `setXxx` em sequência (tables, gasTypes, allocations...) que nem
-    // sempre colapsam num commit só — sem debounce, cada assentamento parcial disparava o SEU
-    // PRÓPRIO save (já vimos até 3 POSTs, um deles com estado incompleto). Espera a poeira baixar
-    // e salva só o estado já assentado, nunca um instantâneo no meio do caminho.
-    const timeoutId = window.setTimeout(() => {
-      saveEntity('almoxerifado', {
-        version: 2,
-        tables,
-        gasTypes,
-        allocations,
-        baixasHistorico,
-        alocacoesHistorico,
-        romaneiosHistorico,
-        manutencaoHistorico,
-        selectedForRomaneio: Array.from(selectedForRomaneio),
-        imagensPorItem
-      }).catch((error: unknown) => {
-        console.error('Erro ao salvar Almoxarifado automaticamente:', error);
-        toast.error('Não foi possível salvar as últimas alterações do Estoque. Verifique sua conexão e tente novamente.');
-      });
     }, 400);
     return () => window.clearTimeout(timeoutId);
-  }, [tables, gasTypes, allocations, baixasHistorico, alocacoesHistorico, romaneiosHistorico, manutencaoHistorico, selectedForRomaneio, imagensPorItem]);
+  }, [estadoLocal, saveEntity, aplicarEstado, regravar]);
+
+  // Seleção do romaneio: é de cada pessoa, não do estoque — fica no navegador de quem
+  // seleciona. Antes ia no objeto compartilhado do almoxarifado: marcar um item regravava o
+  // estoque inteiro e a seleção de um usuário aparecia/sumia na tela de outro.
+  const chaveSelecaoRomaneio = `erp-romaneio-selecao:${userSession?.cpf || userSession?.email || 'anon'}`;
+  useEffect(() => {
+    try {
+      const salvo = window.localStorage.getItem(chaveSelecaoRomaneio);
+      if (salvo) setSelectedForRomaneio(new Set(JSON.parse(salvo)));
+    } catch { /* sem storage disponível */ }
+  }, [chaveSelecaoRomaneio]);
+  useEffect(() => {
+    try { window.localStorage.setItem(chaveSelecaoRomaneio, JSON.stringify(Array.from(selectedForRomaneio))); } catch { /* idem */ }
+  }, [chaveSelecaoRomaneio, selectedForRomaneio]);
 
   const handleRemoveGas = (gasToRemove: string) => {
     setGasTypes((prev) => prev.filter((g) => g !== gasToRemove));
@@ -1579,7 +1609,6 @@ export function EstoqueView({ searchQuery, mode = 'manage' }: StockViewProps) {
 
     if (!resultado) return;
 
-    skipNextAutoSave.current = true;
     setTables(resultado.nextTables);
     setAllocations(resultado.nextAllocations);
     setBaixasHistorico(resultado.nextBaixasHistorico);
@@ -1720,7 +1749,7 @@ export function EstoqueView({ searchQuery, mode = 'manage' }: StockViewProps) {
     // componente — mesmo motivo de `comAlmoxarifadoAtual` em ManutencaoView.tsx/
     // almoxarifadoSeguro.ts: o contexto reidrata `almoxerifado` sozinho a cada 45s/foco de aba,
     // mas essa tela usa estado local espelhado + auto-save (debounce de 400ms), então uma
-    // hidratação concorrente que o componente já ignorou (ver `hasHydratedPersistedState`) deixa
+    // hidratação concorrente que o componente ainda não mesclou (ver estoqueMescla.ts) deixa
     // `tables` divergente do servidor. Cadastrar em cima dessa cópia desatualizada tinha dois
     // efeitos: (1) `generateItemId`/`makeRow` geravam o MESMO id pra duas pessoas cadastrando
     // quase ao mesmo tempo na mesma categoria (o índice vem de `table.rows.length`, que cada
@@ -1759,10 +1788,6 @@ export function EstoqueView({ searchQuery, mode = 'manage' }: StockViewProps) {
 
     if (!resultado) return;
 
-    // Evita que o auto-save (disparado pelo `setTables` abaixo) regrave por cima com uma cópia
-    // que, no instante do debounce, já pode estar de novo desatualizada em relação ao que
-    // acabou de ser salvo — o resultado já é o que está no servidor.
-    skipNextAutoSave.current = true;
     setTables(resultado.nextTables);
 
     setFiltro('');
@@ -1836,7 +1861,6 @@ export function EstoqueView({ searchQuery, mode = 'manage' }: StockViewProps) {
 
     if (!resultado) return;
 
-    skipNextAutoSave.current = true;
     setTables(resultado.nextTables);
     setManutencaoHistorico(resultado.nextManutencaoHistorico);
 
@@ -1995,7 +2019,6 @@ export function EstoqueView({ searchQuery, mode = 'manage' }: StockViewProps) {
 
     if (!resultado) return;
 
-    skipNextAutoSave.current = true;
     setTables(resultado.nextTables);
     setAlocacoesHistorico(resultado.nextAlocacoesHistorico);
   };
@@ -2053,7 +2076,6 @@ export function EstoqueView({ searchQuery, mode = 'manage' }: StockViewProps) {
 
     if (!resultado) return;
 
-    skipNextAutoSave.current = true;
     setTables(resultado.nextTables);
     setAlocacoesHistorico(resultado.nextAlocacoesHistorico);
 
@@ -2390,7 +2412,6 @@ export function EstoqueView({ searchQuery, mode = 'manage' }: StockViewProps) {
 
     if (!resultado) return;
 
-    skipNextAutoSave.current = true;
     setTables(resultado.nextTables);
     setAlocacoesHistorico(resultado.nextAlocacoesHistorico);
     setBaixasHistorico(resultado.nextBaixasHistorico);

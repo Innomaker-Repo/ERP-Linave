@@ -1,5 +1,9 @@
 import api from './api';
 
+/** `lancarErro`: propaga a falha em vez de devolver vazio — o ErpContext usa pra manter
+ * os dados que já estavam na tela quando uma busca falha (rede/timeout). */
+type OpcoesBusca = { lancarErro?: boolean };
+
 /**
  * Serviço de Medições (tabela SQL `comercialapp_medicao` + `medicaoitem`).
  * Uma medição é por OS; uma OS pode ter várias (histórico). Só medição aprovada
@@ -84,7 +88,7 @@ const mapToApi = (m: any) => ({
   })),
 });
 
-export const getMedicoes = async (filtros: { ordemServico?: any; negocio?: any; status?: string } = {}): Promise<any[]> => {
+export const getMedicoes = async (filtros: { ordemServico?: any; negocio?: any; status?: string } = {}, opcoes: OpcoesBusca = {}): Promise<any[]> => {
   try {
     const params: Record<string, string> = {};
     if (filtros.ordemServico) params.ordem_servico = String(filtros.ordemServico);
@@ -96,6 +100,7 @@ export const getMedicoes = async (filtros: { ordemServico?: any; negocio?: any; 
       : (Array.isArray(response.data?.results) ? response.data.results : []);
     return items.map(mapFromApi);
   } catch (error) {
+    if (opcoes.lancarErro) throw error;
     console.error('Erro ao carregar medições SQL:', error);
     return [];
   }
